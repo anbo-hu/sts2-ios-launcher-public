@@ -1,0 +1,302 @@
+# Tracks upstream STS2 Mobile releases, merges this fork's Steam Cloud / China CDN fix
+# (fix/aliyun-cloud-storage-hosts) onto the latest upstream release tag, runs the full test
+# suite, builds the unsigned IPA, and publishes a GitHub Release with an AltStore/SideStore source.
+#
+# Lives on this fork's default branch only so the upstream PR branch stays clean.
+name: Sync Upstream & Build China CDN IPA
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream release tag to build (leave blank for latest upstream release)"
+        required: false
+        default: ""
+        type: string
+      cdn_branch:
+        description: "Fork branch containing the Steam Cloud / China CDN fix"
+        required: false
+        default: "fix/aliyun-cloud-storage-hosts"
+        type: string
+      force_build:
+        description: "Rebuild and update the GitHub Release even if this version already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-cdn
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_build: ${{ steps.prepare.outputs.should_build }}
+      upstream_tag: ${{ steps.prepare.outputs.upstream_tag }}
+      release_tag: ${{ steps.prepare.outputs.release_tag }}
+      build_branch: ${{ steps.prepare.outputs.build_branch }}
+      build_sha: ${{ steps.prepare.outputs.build_sha }}
+      app_version: ${{ steps.prepare.outputs.app_version }}
+      macos_runner: ${{ steps.prepare.outputs.macos_runner }}
+      developer_dir: ${{ steps.prepare.outputs.developer_dir }}
+    steps:
+      - name: Check out fork repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Sync upstream release and apply China CDN fix
+        id: prepare
+        shell: bash
+        env:
+          UPSTREAM_REPO: MikeMikerson/sts2-ios-launcher-public
+          UPSTREAM_TAG_INPUT: ${{ inputs.upstream_tag }}
+          CDN_BRANCH: ${{ inputs.cdn_branch || 'fix/aliyun-cloud-storage-hosts' }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$UPSTREAM_TAG_INPUT" ]]; then
+            UPSTREAM_TAG="$UPSTREAM_TAG_INPUT"
+          else
+            UPSTREAM_TAG="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)"
+          fi
+
+          if [[ ! "$UPSTREAM_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid upstream tag: $UPSTREAM_TAG"
+            exit 1
+          fi
+          if [[ ! "$CDN_BRANCH" =~ ^[0-9A-Za-z._/-]+$ ]]; then
+            echo "::error::Invalid CDN branch name: $CDN_BRANCH"
+            exit 1
+          fi
+
+          RELEASE_TAG="${UPSTREAM_TAG}-china-cdn"
+          BUILD_BRANCH="build/${UPSTREAM_TAG}-china-cdn"
+
+          echo "Upstream tag: $UPSTREAM_TAG"
+          echo "Release tag:  $RELEASE_TAG"
+          echo "Build branch: $BUILD_BRANCH"
+          echo "CDN branch:   $CDN_BRANCH"
+
+          if [[ "$FORCE_BUILD" != "true" ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream Sync Check"
+              echo "- Latest upstream release: \`$UPSTREAM_TAG\`"
+              echo "- Fork release \`$RELEASE_TAG\` already exists. Skipped."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          else
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          fi
+
+          git fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          git fetch --no-tags origin "refs/heads/${CDN_BRANCH}:refs/remotes/origin/${CDN_BRANCH}"
+
+          if git ls-remote --exit-code --heads origin "$BUILD_BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/heads/${BUILD_BRANCH}:refs/remotes/origin/${BUILD_BRANCH}"
+            git checkout -B "$BUILD_BRANCH" "refs/remotes/origin/${BUILD_BRANCH}"
+            if ! git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}" HEAD; then
+              git merge --no-ff -m "Merge upstream ${UPSTREAM_TAG} into ${BUILD_BRANCH}" "refs/tags/${UPSTREAM_TAG}"
+            fi
+          else
+            git checkout -B "$BUILD_BRANCH" "refs/tags/${UPSTREAM_TAG}"
+          fi
+
+          if git merge-base --is-ancestor "refs/remotes/origin/${CDN_BRANCH}" HEAD; then
+            echo "Branch ${BUILD_BRANCH} already contains ${CDN_BRANCH}."
+          else
+            if ! git merge --no-ff -m "Merge ${CDN_BRANCH} into upstream ${UPSTREAM_TAG}" "refs/remotes/origin/${CDN_BRANCH}"; then
+              echo "::error::Merge conflict while applying ${CDN_BRANCH} onto upstream ${UPSTREAM_TAG}:"
+              git diff --name-only --diff-filter=U || true
+              exit 1
+            fi
+          fi
+
+          BUILD_SHA="$(git rev-parse HEAD)"
+          REMOTE_SHA="$(git ls-remote origin "refs/heads/${BUILD_BRANCH}" | awk '{print $1}')"
+          if [[ "$REMOTE_SHA" != "$BUILD_SHA" ]]; then
+            if ! git push origin "HEAD:refs/heads/${BUILD_BRANCH}"; then
+              echo "::error::Failed to push ${BUILD_BRANCH}. If upstream updated .github/workflows/*, sync this fork's default branch or configure a SYNC_PAT secret with workflow scope."
+              exit 1
+            fi
+          fi
+
+          APP_VERSION="$(sed -n 's/^config\/version="\(.*\)"$/\1/p' src/STS2Mobile.FullGame/project.godot | tr -d '\r')"
+          if [[ -z "$APP_VERSION" ]]; then
+            echo "::error::Could not read config/version from src/STS2Mobile.FullGame/project.godot"
+            exit 1
+          fi
+          if [[ "${UPSTREAM_TAG#v}" != "$APP_VERSION" ]]; then
+            echo "::error::Upstream tag $UPSTREAM_TAG does not match config/version (\"$APP_VERSION\") in project.godot"
+            exit 1
+          fi
+
+          MACOS_RUNNER="$(sed -n 's/^[[:space:]]*runs-on:[[:space:]]*//p' .github/workflows/build-ipa.yml | head -n 1 | tr -d '\r')"
+          DEVELOPER_DIR="$(sed -n 's/^[[:space:]]*DEVELOPER_DIR:[[:space:]]*//p' .github/workflows/build-ipa.yml | head -n 1 | tr -d '\r')"
+          MACOS_RUNNER="${MACOS_RUNNER:-xcode-27}"
+          DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode_27.2.app/Contents/Developer}"
+
+          {
+            echo "should_build=true"
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "release_tag=$RELEASE_TAG"
+            echo "build_branch=$BUILD_BRANCH"
+            echo "build_sha=$BUILD_SHA"
+            echo "app_version=$APP_VERSION"
+            echo "macos_runner=$MACOS_RUNNER"
+            echo "developer_dir=$DEVELOPER_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream Sync Ready"
+            echo "- Upstream tag: \`$UPSTREAM_TAG\` (app version \`$APP_VERSION\`)"
+            echo "- CDN fix branch: \`$CDN_BRANCH\`"
+            echo "- Build branch: \`$BUILD_BRANCH\` (\`$BUILD_SHA\`)"
+            echo "- Release tag: \`$RELEASE_TAG\`"
+            echo "- Runner: \`$MACOS_RUNNER\` (\`$DEVELOPER_DIR\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ${{ needs.sync.outputs.macos_runner }}
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: ${{ needs.sync.outputs.developer_dir }}
+      BUNDLE_ID: io.github.${{ github.repository_owner }}.sts2mobile
+      STS2_APP_BUILD: ${{ github.run_number }}
+      STS2_APP_VERSION: ${{ needs.sync.outputs.app_version }}
+      UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+      RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+      BUILD_BRANCH: ${{ needs.sync.outputs.build_branch }}
+      BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out patched release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.build_branch }}
+          persist-credentials: false
+
+      - name: Verify checked-out commit and set signing config
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          if [[ "$actual_sha" != "$BUILD_SHA" ]]; then
+            echo "Expected commit $BUILD_SHA on $BUILD_BRANCH, got $actual_sha."
+            exit 1
+          fi
+          mkdir -p .local .work/logs
+          bundle="$(printf '%s' "$BUNDLE_ID" | tr '[:upper:]' '[:lower:]')"
+          printf '{\n  "bundle": "%s",\n  "team": ""\n}\n' "$bundle" > .local/signing.json
+          cat .local/signing.json
+
+      - name: Check Xcode
+        run: ./setup.sh --check 2>&1 | tee .work/logs/ci-check.log
+
+      - name: Free disk space
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h .
+          active_xcode="${DEVELOPER_DIR%/Contents/Developer}"
+          for app in /Applications/Xcode*.app; do
+            if [[ -d "$app" && "$app" != "$active_xcode" ]]; then
+              sudo rm -rf "$app"
+            fi
+          done
+          rm -rf "$ANDROID_HOME"
+          df -h .
+
+      - name: Prepare the toolchain and the host export
+        run: ./setup.sh --prepare-only 2>&1 | tee .work/logs/ci-prepare.log
+
+      - name: Run the tests
+        run: scripts/test.sh 2>&1 | tee .work/logs/ci-test.log
+
+      - name: Build the unsigned app
+        run: scripts/build-mono.sh --unsigned 2>&1 | tee .work/logs/ci-build.log
+
+      - name: Scan the IPA for game files
+        run: tools/python/bin/python3 tools/scan_no_game_files.py analysis/full-game-mono/FullGame.ipa 2>&1 | tee .work/logs/ci-scan.log
+
+      - name: Check that the build left no file outside the ignored folders
+        run: |
+          git status --porcelain -uall | tee .work/logs/ci-status.log
+          test ! -s .work/logs/ci-status.log
+
+      - name: Show the end of the newest log
+        if: failure()
+        run: |
+          df -h .
+          newest="$(ls -t .work/logs/*.log analysis/full-game-ios/export.log 2>/dev/null | grep -v '/ci-' | head -1 || true)"
+          echo "$newest"
+          tail -n 40 "$newest"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: STS2Mobile-unsigned-ipa
+          path: analysis/full-game-mono/FullGame.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=.work/release
+          mkdir -p "$release"
+          ipa="STS2Mobile-$STS2_APP_VERSION.ipa"
+          cp analysis/full-game-mono/FullGame.ipa "$release/$ipa"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
+          tools/python/bin/python3 tools/make_altstore_source.py "$release/$ipa" \
+            --download-url "$base/$ipa" --icon-url "$base/icon.png" \
+            --website "https://github.com/$GITHUB_REPOSITORY" \
+            --notes "STS2 Mobile $UPSTREAM_TAG with Steam Cloud / China CDN host allowlist fix." \
+            --output "$release/altstore-source.json"
+          cp src/STS2Mobile.FullGame/icon.png "$release/icon.png"
+          cat > "$release/notes.md" <<EOF
+          Unsigned IPA of STS2 Mobile $UPSTREAM_TAG with this fork's Steam Cloud / China CDN host allowlist fix (\`$BUILD_BRANCH\`). It holds none of Slay the Spire 2: the app downloads the game from Steam after you sign in with an account that owns it.
+
+          Install it with your own Apple ID, from Windows or a Mac, with Sideloadly or AltStore, or add this source to AltStore or SideStore:
+
+          https://github.com/$GITHUB_REPOSITORY/releases/latest/download/altstore-source.json
+
+          See "Install without a Mac" in the README.
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$release/$ipa" "$release/icon.png" "$release/altstore-source.json"
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "STS2 Mobile $UPSTREAM_TAG (China CDN)" \
+              --notes-file "$release/notes.md"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$BUILD_SHA" \
+              --title "STS2 Mobile $UPSTREAM_TAG (China CDN)" \
+              --notes-file "$release/notes.md" \
+              "$release/$ipa" "$release/icon.png" "$release/altstore-source.json"
+          fi
